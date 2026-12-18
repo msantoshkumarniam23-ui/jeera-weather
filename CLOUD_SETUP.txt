@@ -1,0 +1,25 @@
+JEERA WEATHER - CLOUD VERSION (runs even when your laptop is off)
+
+BEFORE YOU START - copy two files from your laptop folder into this folder:
+  C:\JeeraWeather_Automation\imd_stations.csv   ->  into this folder
+  C:\JeeraWeather_Automation\data\store.json    ->  into a folder named "data" here (create it)
+(They keep your saved history and the IMD station list.)
+
+1. Make a free account at github.com and sign in.
+2. Top right "+" > New repository. Name: jeera-weather. Choose PRIVATE. Click Create.
+3. Click "uploading an existing file". Drag in everything from this folder
+   (including the "data" folder). Click Commit changes.
+4. Check the hidden folder: in the repository you should see ".github/workflows/update.yml".
+   If it is missing: Add file > Create new file, type  .github/workflows/update.yml  as the name,
+   open update_yml_copy.txt here, copy everything, paste, Commit.
+5. Click the "Actions" tab. If asked, click "I understand my workflows, enable them".
+6. Left side: "Jeera weather update" > "Run workflow" > Run workflow. Wait 3-8 minutes.
+7. Click the finished run > "update" > open the step "Can this server read IMD?"
+   It must say "RESULT: IMD reachable and readable". Send me a photo of that step.
+
+GETTING YOUR FILES
+  Repository > switch branch from "main" to "data" > click Dashboard_Compare_All.html
+  or Jeera_Weather_Data.xlsx > "Download raw file" (the download button).
+
+AFTER IT WORKS, stop the laptop task so two copies do not disagree (open PowerShell as admin):
+  schtasks /Change /TN "Jeera Weather Update" /DISABLE

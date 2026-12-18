@@ -1,0 +1,74 @@
+name: Jeera weather update
+
+on:
+  schedule:
+    - cron: "0 1 * * *"     # 06:30 IST  full update
+    - cron: "30 6 * * *"    # 12:00 IST  full update
+    - cron: "0 13 * * *"    # 18:30 IST  IMD
+    - cron: "0 14 * * *"    # 19:30 IST  IMD
+    - cron: "0 16 * * *"    # 21:30 IST  IMD
+    - cron: "0 18 * * *"    # 23:30 IST  IMD
+  workflow_dispatch:         # lets you press "Run workflow" by hand
+
+concurrency:
+  group: jeera
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install openpyxl
+        run: pip install openpyxl
+
+      - name: Bring back saved data from last run
+        run: |
+          git fetch origin data || true
+          git checkout FETCH_HEAD -- data/store.json 2>/dev/null || echo "no saved data yet - using the uploaded starting data"
+
+      - name: Can this server read IMD?
+        continue-on-error: true
+        run: python update_weather.py --check-imd
+
+      - name: Update data
+        id: run
+        continue-on-error: true
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            case "${{ github.event.schedule }}" in
+              "0 1 * * *"|"30 6 * * *") python update_weather.py ;;
+              *) python update_weather.py --imd-only ;;
+            esac
+          else
+            python update_weather.py
+          fi
+
+      - name: Publish dashboard, Excel and data to branch "data"
+        if: always()
+        run: |
+          mkdir -p /tmp/pub/data
+          cp Dashboard_Compare_All.html Jeera_Weather_Data.xlsx /tmp/pub/ 2>/dev/null || true
+          cp data/store.json /tmp/pub/data/ 2>/dev/null || true
+          cp logs/update.log /tmp/pub/ 2>/dev/null || true
+          cd /tmp/pub
+          git init -q -b data
+          git config user.name "jeera-bot"
+          git config user.email "jeera-bot@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Update $(date -u '+%Y-%m-%d %H:%M') UTC"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git push -f origin data
+
+      - name: Mark the run red if the update had a problem
+        if: steps.run.outcome == 'failure'
+        run: exit 1
