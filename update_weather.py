@@ -21,6 +21,8 @@ IMD_URLS = ["https://city.imd.gov.in/citywx/city_weather_test_try_warnings.php?i
             "https://city.imd.gov.in/citywx/citywxnew.php?id=%s"]
 
 EXTRA = []
+DEADLINE = {}
+def over(name): return time.time() > DEADLINE.get(name, 1e18)
 
 def now(): return datetime.now(IST)
 
@@ -37,7 +39,7 @@ def fetch(url, tries=4, timeout=60):
     ctx = None
     for n in range(tries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (JeeraWeather)"})
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", "Accept": "text/html,application/json;q=0.9,*/*;q=0.8", "Accept-Language": "en-IN,en;q=0.9"})
             with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
                 return r.read().decode("utf-8", "replace")
         except Exception as e:
@@ -47,7 +49,7 @@ def fetch(url, tries=4, timeout=60):
                 ctx = ssl._create_unverified_context()
                 continue
             if n == tries - 1 or getattr(e, "code", 0) in (403, 404): raise
-            time.sleep(65 if getattr(e, "code", 0) == 429 else 5 * (n + 1))
+            time.sleep(20 if getattr(e, "code", 0) == 429 else 5 * (n + 1))
     raise RuntimeError("could not fetch " + url)
 
 def wait_for_internet(minutes=10):
@@ -100,27 +102,35 @@ def day_night(hours, t_now):
     return past, future
 
 # ---------- Open-Meteo ----------
+def window_start(have, today):
+    """first full run loads the whole season; later runs only refresh the last 15 days"""
+    return START if len(have) < 5 else max(START, today - timedelta(15))
+
 def get_open_meteo(locs, store):
+    DEADLINE["om"] = time.time() + 12 * 60
     today = now().date()
     ok = 0
     for i in range(0, len(locs), 10):
+        if over("om"):
+            log("Open-Meteo: time limit reached - keeping saved data for the remaining towns"); break
         chunk = locs[i:i + 10]
+        w0 = min(window_start(store["om"].get(x["town"], {}), today) for x in chunk)
         q = "latitude=%s&longitude=%s&hourly=temperature_2m&timezone=Asia%%2FKolkata" % (
             ",".join(x["latitude"] for x in chunk), ",".join(x["longitude"] for x in chunk))
         hours = [dict() for _ in chunk]
         urls = []
         hist_end = min(today - timedelta(1), END + timedelta(1))
-        if hist_end >= START:
-            urls.append("https://historical-forecast-api.open-meteo.com/v1/forecast?%s&start_date=%s&end_date=%s" % (q, START, hist_end))
+        if hist_end >= w0:
+            urls.append("https://historical-forecast-api.open-meteo.com/v1/forecast?%s&start_date=%s&end_date=%s" % (q, w0, hist_end))
         urls.append("https://api.open-meteo.com/v1/forecast?%s&past_days=3&forecast_days=16" % q)
         try:
             for u in urls:
-                res = json.loads(fetch(u))
+                res = json.loads(fetch(u, tries=2))
                 res = res if isinstance(res, list) else [res]
                 for k, r in enumerate(res):
                     for t, v in zip(r["hourly"]["time"], r["hourly"]["temperature_2m"]):
                         if v is not None: hours[k][datetime.fromisoformat(t)] = v
-                time.sleep(3)
+                time.sleep(2)
         except Exception as e:
             log("Open-Meteo failed for %s...: %s" % (chunk[0]["town"], e)); continue
         for x, h in zip(chunk, hours):
@@ -132,13 +142,15 @@ def get_open_meteo(locs, store):
     return ok
 
 # ---------- NASA POWER ----------
-def nasa_one(x):
+def nasa_one(x, have=None):
+    if over("nasa"): return x["town"], None
+    w0 = window_start(have or {}, now().date())
     url = ("https://power.larc.nasa.gov/api/temporal/hourly/point?parameters=T2M&community=AG"
            "&latitude=%s&longitude=%s&start=%s&end=%s&format=JSON&time-standard=UTC") % (
-        x["latitude"], x["longitude"], (START - timedelta(1)).strftime("%Y%m%d"),
+        x["latitude"], x["longitude"], (w0 - timedelta(1)).strftime("%Y%m%d"),
         min(now().date(), END + timedelta(1)).strftime("%Y%m%d"))
     try:
-        data = json.loads(fetch(url, timeout=120))["properties"]["parameter"]["T2M"]
+        data = json.loads(fetch(url, tries=2, timeout=90))["properties"]["parameter"]["T2M"]
         hours = {datetime.strptime(k, "%Y%m%d%H") + timedelta(hours=5, minutes=30): v
                  for k, v in data.items() if v is not None and v > -900}
         past, _ = day_night(hours, now())
@@ -148,9 +160,10 @@ def nasa_one(x):
         return x["town"], None
 
 def get_nasa(locs, store):
+    DEADLINE["nasa"] = time.time() + 10 * 60
     ok = 0
     with ThreadPoolExecutor(3) as pool:
-        for town, past in pool.map(nasa_one, locs):
+        for town, past in pool.map(lambda x: nasa_one(x, store["nasa"].get(x["town"])), locs):
             if past:
                 store["nasa"].setdefault(town, {}).update(past); ok += 1
     return ok
@@ -297,47 +310,45 @@ def get_imd(locs, store, imd_only):
         ids = {r["town"]: r["imd_id"].strip() for r in read_csv(P("imd_stations.csv")) if r["imd_id"].strip()}
     ids.update(imd_only)
     today = now().date()
-    def one(item):
+    errors = {}
+    def read_page(u, sid):
+        try:
+            return parse_imd(fetch(u % sid, tries=2, timeout=45), today)
+        except Exception as e:
+            msg = str(e)[:60]
+            errors[msg] = errors.get(msg, 0) + 1
+            return {}, {}
+    def one_full(item):
         key, sid = item
-        a, f, h = {}, {}, {}
-        for u in IMD_URLS:                     # read BOTH pages: each one fills what the other lacks
-            try:
-                a2, f2 = parse_imd(fetch(u % sid, tries=3), today)
-            except Exception as e:
-                log("IMD %s (%s): %s" % (key, sid, e)); continue
-            for d, row in a2.items():
-                cur = a.setdefault(d, [None] * 4)
-                for j in range(4):
-                    if cur[j] is None: cur[j] = row[j]
-            if not f: f = f2
-        if not CHART["dead"]:                  # history chart: gives days a run missed
-            try:
-                raw = fetch(chart_url() % sid, tries=2, timeout=40)
-                h = parse_chart(raw, today)
-                if not h and not os.path.exists(P("logs", "imd_chart_sample.html")):
-                    write_atomic(P("logs", "imd_chart_sample.html"), raw)
-            except urllib.error.HTTPError as e:
-                if e.code in (403, 404) and not CHART["dead"]:
-                    CHART["dead"] = True
-                    log("IMD history chart address not found (HTTP %s) - skipping it. Past days can be added in IMD_manual.csv" % e.code)
-            except Exception as e:
-                log("IMD chart %s (%s): %s" % (key, sid, e))
-        return key, a, f, h
-    ok = got_chart = 0
-    with ThreadPoolExecutor(3) as pool:
-        for key, a, f, h in pool.map(one, ids.items()):
-            cur = store["imd"].setdefault(key, {})
-            for d, row in h.items():           # history only fills days we do not have yet
-                have = cur.setdefault(d, [None] * 4)
-                for j in (0, 3):
-                    if have[j] is None: have[j] = row[j]
-            for d, row in a.items():           # the daily page is the latest word
-                if START.isoformat() <= d <= END.isoformat():
-                    old = cur.get(d, [None] * 4)
-                    cur[d] = [n if n is not None else o for n, o in zip(row, old)]
-            if f: store["imdf"][key] = f
-            ok += bool(a or f or h)
-            got_chart += bool(h)
+        a, f = read_page(IMD_URLS[1], sid)           # one page per station is enough most times
+        if not a:                                    # fall back to the other page only if needed
+            a, f = read_page(IMD_URLS[0], sid)
+        time.sleep(0.3)
+        return key, sid, a, f
+    results = {}
+    with ThreadPoolExecutor(2) as pool:
+        for key, sid, a, f in pool.map(one_full, ids.items()):
+            results[key] = (sid, a, f)
+    missing = [k for k, (sid, a, f) in results.items() if not (a or f)]
+    if missing and len(missing) < len(ids):          # second try for the stations that failed
+        time.sleep(30)
+        for k in missing:
+            sid = results[k][0]
+            _, _, a, f = one_full((k, sid))
+            results[k] = (sid, a, f)
+    ok = 0
+    for key, (sid, a, f) in results.items():
+        cur = store["imd"].setdefault(key, {})
+        for d, row in a.items():
+            if START.isoformat() <= d <= END.isoformat():
+                old = cur.get(d, [None] * 4)
+                cur[d] = [n if n is not None else o for n, o in zip(row, old)]
+        if f: store["imdf"][key] = f
+        ok += bool(a or f)
+    if errors:
+        worst = sorted(errors.items(), key=lambda kv: -kv[1])[:2]
+        EXTRA.append("IMD problems: " + "; ".join("%s x%d" % kv for kv in worst))
+        log("IMD errors: %s" % errors)
     # how many stations have the latest day's maximum (IMD posts it in the evening)
     days = [d for v in store["imd"].values() for d, r in v.items() if r[0] is not None]
     if days:
