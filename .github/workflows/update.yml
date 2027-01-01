@@ -5,9 +5,7 @@ on:
     - cron: "0 1 * * *"     # 06:30 IST  full update
     - cron: "30 6 * * *"    # 12:00 IST  full update
     - cron: "0 13 * * *"    # 18:30 IST  IMD
-    - cron: "0 14 * * *"    # 19:30 IST  IMD
     - cron: "0 16 * * *"    # 21:30 IST  IMD
-    - cron: "0 18 * * *"    # 23:30 IST  IMD
   workflow_dispatch:         # lets you press "Run workflow" by hand
 
 concurrency:
@@ -20,7 +18,7 @@ permissions:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -31,17 +29,16 @@ jobs:
       - name: Install openpyxl
         run: pip install openpyxl
 
-      - name: Bring back saved data from last run
+      - name: Bring back saved data and last published files
         run: |
           git fetch origin data || true
-          git checkout FETCH_HEAD -- data/store.json 2>/dev/null || echo "no saved data yet - using the uploaded starting data"
-
-      - name: Can this server read IMD?
-        continue-on-error: true
-        run: python update_weather.py --check-imd
+          for f in data/store.json Dashboard_Compare_All.html Jeera_Weather_Data.xlsx; do
+            git checkout FETCH_HEAD -- "$f" 2>/dev/null || echo "no saved $f yet"
+          done
 
       - name: Update data
         id: run
+        timeout-minutes: 20
         continue-on-error: true
         run: |
           if [ "${{ github.event_name }}" = "schedule" ]; then
@@ -57,9 +54,12 @@ jobs:
         if: always()
         run: |
           mkdir -p /tmp/pub/data
-          cp Dashboard_Compare_All.html Jeera_Weather_Data.xlsx /tmp/pub/ 2>/dev/null || true
-          cp data/store.json /tmp/pub/data/ 2>/dev/null || true
+          for f in Dashboard_Compare_All.html Jeera_Weather_Data.xlsx; do
+            if [ -s "$f" ]; then cp "$f" /tmp/pub/; else echo "WARNING: $f missing - not publishing"; fi
+          done
+          if [ -s data/store.json ]; then cp data/store.json /tmp/pub/data/; fi
           cp logs/update.log /tmp/pub/ 2>/dev/null || true
+          if [ ! -s /tmp/pub/Dashboard_Compare_All.html ]; then echo "Nothing to publish - keeping the old data branch"; exit 0; fi
           cd /tmp/pub
           git init -q -b data
           git config user.name "jeera-bot"
