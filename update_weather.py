@@ -302,6 +302,15 @@ def find_imd_stations(locs):
         csv.writer(f).writerows([("town", "imd_id", "imd_name")] + rows)
     return rows
 
+def imd_alive():
+    for u in IMD_URLS:
+        try:
+            a, f = parse_imd(fetch(u % "42348", tries=1, timeout=20), now().date())
+            if a or f: return True
+        except Exception:
+            pass
+    return False
+
 def get_imd(locs, store, imd_only):
     if "--find-imd" in sys.argv or not os.path.exists(P("imd_stations.csv")):
         find_imd_stations(locs)
@@ -309,6 +318,10 @@ def get_imd(locs, store, imd_only):
     if os.path.exists(P("imd_stations.csv")):
         ids = {r["town"]: r["imd_id"].strip() for r in read_csv(P("imd_stations.csv")) if r["imd_id"].strip()}
     ids.update(imd_only)
+    if not imd_alive():
+        EXTRA.append("IMD unavailable (its old city pages no longer answer)")
+        log("IMD probe failed - skipping IMD this run")
+        return 0, 0
     today = now().date()
     errors = {}
     def read_page(u, sid):
@@ -565,6 +578,8 @@ def main():
             try:
                 res = fn()
                 ok, tot = res if total is None else (res, total)
+                if tot == 0:                       # IMD skipped: reported in the status line, not an error
+                    continue
                 status.append("%s %d/%d locations" % (name, ok, tot))
                 good = good and ok >= 0.8 * tot and ok > 0
             except Exception:
